@@ -148,148 +148,174 @@ def api_call_point(coord_lv95):
 
 
 
-#Load input data from config file
-config = json.load(open('config.json'))
-center_point = config["center_point"]
-radius = config["radius"]
-min_resolution = config["min_resolution"]
+def load_config(path="config.json"):
+    with open(path, "r") as f:
+        return json.load(f)
 
 
-#Get street network from OSM
-G = ox.graph_from_point(
-            center_point, dist=int(radius * 1.05), network_type="drive"
-        )
-nodes, edges = ox.graph_to_gdfs(G, nodes=True, edges=True)
+def generate_elevation_plot(config=None):
+    """
+    Runs the elevation workflow and returns (matplotlib Figure, stats dict).
+    If no config is provided, it is loaded from config.json.
+    """
+    if config is None:
+        config = load_config()
 
-#Define center point in GeoPandas
-center_gdf = gpd.GeoSeries([Point(center_point[1], center_point[0])],  # lon, lat!
-                           crs="EPSG:4326")
+    center_point = config["center_point"]
+    radius = config["radius"]
+    min_resolution = config["min_resolution"]
 
-#Transform to 3857 for distance calculations
-center_m = center_gdf.to_crs(3857)
+    #Get street network from OSM
+    G = ox.graph_from_point(
+                center_point, dist=int(radius * 1.05), network_type="drive"
+            )
+    nodes, edges = ox.graph_to_gdfs(G, nodes=True, edges=True)
 
-#Transform to Swiss coordinate system for API call
-center_ch = center_gdf.to_crs(2056)
-center_for_api = (center_ch.iloc[0].x, center_ch.iloc[0].y)
-#Get elevation of center point
-elevation_center = api_call_point(center_for_api)
+    #Define center point in GeoPandas
+    center_gdf = gpd.GeoSeries([Point(center_point[1], center_point[0])],  # lon, lat!
+                               crs="EPSG:4326")
 
+    #Transform to 3857 for distance calculations
+    center_m = center_gdf.to_crs(3857)
 
-# Define cricle in Meter
-circle_m = center_m.buffer(radius)
-
-# Transform circle back to WGS84
-circle = circle_m.to_crs(4326).iloc[0]
-
-#Get all edges which lie within the circle (also partly)
-edges_circle = edges[edges.intersects(circle)]
-nodes_circle = nodes[nodes.intersects(circle)]
-
-#Get all edges which intersect with the circle
-edges_intersecting = edges[edges.intersects(circle)]
-
-#Clip the intersecting edges to the circle
-edges_clipped = edges_intersecting.copy()
-edges_clipped["geometry"] = edges_clipped.geometry.intersection(circle)
-edges_clipped = edges_clipped[~edges_clipped.geometry.is_empty]
+    #Transform to Swiss coordinate system for API call
+    center_ch = center_gdf.to_crs(2056)
+    center_for_api = (center_ch.iloc[0].x, center_ch.iloc[0].y)
+    #Get elevation of center point
+    elevation_center = api_call_point(center_for_api)
 
 
+    # Define cricle in Meter
+    circle_m = center_m.buffer(radius)
 
-#Transform back to 3857 for plotting
-edges_3857 = edges_clipped.to_crs(3857)
-nodes_3857 = nodes_circle.to_crs(3857)
+    # Transform circle back to WGS84
+    circle = circle_m.to_crs(4326).iloc[0]
 
-#Prepare columns for profile data
-edges_3857["profile_height"] = None
-edges_3857["profile_coords"] = None
+    #Get all edges which lie within the circle (also partly)
+    edges_circle = edges[edges.intersects(circle)]
+    nodes_circle = nodes[nodes.intersects(circle)]
 
-#Prepare arrays for all points
-all_points_x = np.array([])
-all_points_y = np.array([])
-all_points_h = np.array([])
-transformer = Transformer.from_crs(2056, 3857, always_xy=True)
+    #Get all edges which intersect with the circle
+    edges_intersecting = edges[edges.intersects(circle)]
+
+    #Clip the intersecting edges to the circle
+    edges_clipped = edges_intersecting.copy()
+    edges_clipped["geometry"] = edges_clipped.geometry.intersection(circle)
+    edges_clipped = edges_clipped[~edges_clipped.geometry.is_empty]
 
 
-profiles_to_plot = []
-total_profiles_found = 0
 
-#Get elevation profiles for all edges
-#Save profile in three ways: to plot directly, to save in edges geodataframe, and all points combined in numpy array
-for idx in tqdm(edges_3857.index):
-    row = edges_3857.loc[idx]
+    #Transform back to 3857 for plotting
+    edges_3857 = edges_clipped.to_crs(3857)
+    nodes_3857 = nodes_circle.to_crs(3857)
 
-    coords_3857, height = get_profile_for_line(row,min_resolution)
-  
-    if coords_3857.size == 0:
-        continue
+    #Prepare columns for profile data
+    edges_3857["profile_height"] = None
+    edges_3857["profile_coords"] = None
+
+    #Prepare arrays for all points
+    all_points_x = np.array([])
+    all_points_y = np.array([])
+    all_points_h = np.array([])
+    transformer = Transformer.from_crs(2056, 3857, always_xy=True)
+
+
+    profiles_to_plot = []
+    total_profiles_found = 0
+
+    #Get elevation profiles for all edges
+    #Save profile in three ways: to plot directly, to save in edges geodataframe, and all points combined in numpy array
+    for idx in tqdm(edges_3857.index):
+        row = edges_3857.loc[idx]
+
+        coords_3857, height = get_profile_for_line(row,min_resolution)
+      
+        if coords_3857.size == 0:
+            continue
+        else:
+            total_profiles_found += 1
+            points_x = coords_3857[:,0]
+            points_y = coords_3857[:,1]
+            
+            all_points_x = np.concatenate([all_points_x, points_x])
+            all_points_y = np.concatenate([all_points_y, points_y])
+            all_points_h = np.concatenate([all_points_h, height])
+            
+            profiles_to_plot.append({"x": coords_3857[:,0], "y": coords_3857[:,1], "h": height})
+            edges_3857.at[idx, "profile_height"] = height.tolist()
+            edges_3857.at[idx, "profile_coords"] = coords_3857.tolist()
+
+
+    all_heights = all_points_h
+
+    #Get min elevation
+    min_elevation = min(all_heights) if len(all_heights) > 0 else None
+    dh_max = min_elevation - float(elevation_center) if min_elevation is not None else None
+    energy_buffer = - dh_max * config["vehicle_weight"] * 9.81 /(3.6e6) if dh_max is not None else None
+    print("Maximal Elevation drop: ", dh_max, "m")
+    print("Required Energy Buffer: ", energy_buffer, "kWh")
+
+    #Plotting
+    fig, ax = plt.subplots(figsize=(9, 8))
+    cmap = plt.cm.jet
+
+    # Normalize heights for colormap
+    if len(all_heights) > 0:
+        norm = colors.Normalize(vmin=min(all_heights), vmax=max(all_heights))
+
+        # Colorbar
+        sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+        sm.set_array([])
+        plt.colorbar(sm, ax=ax, label="Elevation [m]", fraction=0.04, shrink=0.8)
     else:
-        total_profiles_found += 1
-        points_x = coords_3857[:,0]
-        points_y = coords_3857[:,1]
-        
-        all_points_x = np.concatenate([all_points_x, points_x])
-        all_points_y = np.concatenate([all_points_y, points_y])
-        all_points_h = np.concatenate([all_points_h, height])
-        
-        profiles_to_plot.append({"x": coords_3857[:,0], "y": coords_3857[:,1], "h": height})
-        edges_3857.at[idx, "profile_height"] = height.tolist()
-        edges_3857.at[idx, "profile_coords"] = coords_3857.tolist()
+        norm = None
+
+    # Basemap for background
+    edges_3857.plot(ax=ax, linewidth=1, edgecolor="black", zorder=3)
+    ctx.add_basemap(ax, crs=edges_3857.crs.to_string(),
+                    source=ctx.providers.OpenStreetMap.Mapnik)
+
+    street_width = config["radius"] / 15000
+
+    #Plot each profile as a colored line
+    for p in profiles_to_plot:
+        x, y, h = p["x"], p["y"], p["h"]
+
+        segments = np.stack([
+            np.column_stack([x[:-1], y[:-1]]),
+            np.column_stack([x[1:],  y[1:]])
+        ], axis=1)
+
+        lc = LineCollection(
+            segments,
+            array=h[:-1],   
+            cmap=cmap,
+            norm=norm,
+            linewidths=5,
+        )
+        ax.add_collection(lc)
+
+    # Plot circle boundary
+    circle_3857 = gpd.GeoSeries([circle], crs="EPSG:4326").to_crs(3857)
+    circle_3857.plot(ax=ax, facecolor="none", edgecolor="green", linewidth=2)
+
+    ax.set_title("Elevation Profiles of Streets")
+    ax.set_axis_off()
+
+    print('For', total_profiles_found, 'out of', len(edges_3857), 'streets, the elevation profile could be retrieved.')
+
+    stats = {
+        "total_profiles_found": total_profiles_found,
+        "total_edges": len(edges_3857),
+        "min_elevation": min_elevation,
+        "center_elevation": elevation_center,
+        "dh_max": dh_max,
+        "energy_buffer_kwh": energy_buffer,
+    }
+
+    return fig, stats
 
 
-all_heights = all_points_h
-
-#Get min elevation
-min_elevation = min(all_heights) if len(all_heights) > 0 else None
-dh_max = min_elevation - float(elevation_center) if min_elevation is not None else None
-energy_buffer = - dh_max * config["vehicle_weight"] * 9.81 /(3.6e6) if dh_max is not None else None
-print("Maximal Elevation drop: ", dh_max, "m")
-print("Required Energy Buffer: ", energy_buffer, "kWh")
-
-#Plotting
-fig, ax = plt.subplots(figsize=(9, 8))
-cmap = plt.cm.jet
-
-# Normalize heights for colormap
-if len(all_heights) > 0:
-    norm = colors.Normalize(vmin=min(all_heights), vmax=max(all_heights))
-
-    # Colorbar
-    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
-    sm.set_array([])
-    plt.colorbar(sm, ax=ax, label="Elevation [m]", fraction=0.04, shrink=0.8)
-
-# Basemap for background
-edges_3857.plot(ax=ax, linewidth=1, edgecolor="black", zorder=3)
-ctx.add_basemap(ax, crs=edges_3857.crs.to_string(),
-                source=ctx.providers.OpenStreetMap.Mapnik)
-
-street_width = config["radius"] / 15000
-
-#Plot each profile as a colored line
-for p in profiles_to_plot:
-    x, y, h = p["x"], p["y"], p["h"]
-
-    segments = np.stack([
-        np.column_stack([x[:-1], y[:-1]]),
-        np.column_stack([x[1:],  y[1:]])
-    ], axis=1)
-
-    lc = LineCollection(
-        segments,
-        array=h[:-1],   
-        cmap=cmap,
-        norm=norm,
-        linewidths=5,
-    )
-    ax.add_collection(lc)
-
-# Plot circle boundary
-circle_3857 = gpd.GeoSeries([circle], crs="EPSG:4326").to_crs(3857)
-circle_3857.plot(ax=ax, facecolor="none", edgecolor="green", linewidth=2)
-
-ax.set_title("Elevation Profiles of Streets")
-ax.set_axis_off()
-
-print('For', total_profiles_found, 'out of', len(edges_3857), 'streets, the elevation profile could be retrieved.')
-
-plt.show()
+if __name__ == "__main__":
+    fig, _ = generate_elevation_plot()
+    plt.show()
