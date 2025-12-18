@@ -1,0 +1,43 @@
+
+ETH
+
+{
+    "center_point": [47.3773652052483, 8.54845820139352],
+    "vehicle_weight": 15000,
+    "radius": 500.0, 
+    "min_resolution": 5
+    
+}
+
+Lausanne
+
+{
+    "center_point": [46.516, 6.63282],
+    "vehicle_weight": 15000,
+    "radius": 500.0, 
+    "min_resolution": 5
+    
+}
+
+Zurich
+
+{
+    "center_point": [47.36667, 8.55],
+    "vehicle_weight": 15000,
+    "radius": 500.0, 
+    "min_resolution": 5
+    
+}
+
+Paris
+
+{
+    "center_point": [48.8566, 2.3522],
+    "vehicle_weight": 15000,
+    "radius": 500.0, 
+    "min_resolution": 5
+    
+}
+
+
+

@@ -1,8 +1,9 @@
 {
-    "center_point": [47.3773652052483, 8.54845820139352],
-    "vehicle_weight": 15000,
-    "radius": 500.0, 
-    "min_resolution": 5
-    
+    "center_point": [
+        46.515996015709234,
+        6.632818235299244
+    ],
+    "vehicle_weight": 15000.0,
+    "radius": 500.0,
+    "min_resolution": 5.0
 }
-

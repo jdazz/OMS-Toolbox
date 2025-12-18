@@ -153,7 +153,7 @@ def load_config(path="config.json"):
         return json.load(f)
 
 
-def generate_elevation_plot(config=None):
+def generate_elevation_plot(config=None, stop_event=None):
     """
     Runs the elevation workflow and returns (matplotlib Figure, stats dict).
     If no config is provided, it is loaded from config.json.
@@ -226,6 +226,9 @@ def generate_elevation_plot(config=None):
     #Get elevation profiles for all edges
     #Save profile in three ways: to plot directly, to save in edges geodataframe, and all points combined in numpy array
     for idx in tqdm(edges_3857.index):
+        if stop_event is not None and stop_event.is_set():
+            print("Stop requested, aborting elevation run...")
+            raise SystemExit
         row = edges_3857.loc[idx]
 
         coords_3857, height = get_profile_for_line(row,min_resolution)
