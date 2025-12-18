@@ -1,11 +1,12 @@
-geopandas~=0.14.3
-tqdm
 contextily
-osmnx
-shapely
+geopandas~=0.14.3
 matplotlib
+networkx
 numpy
+osmnx
 pandas
-requests
 pyproj
+requests
+shapely
 streamlit
+tqdm
