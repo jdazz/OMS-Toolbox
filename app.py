@@ -1,19 +1,28 @@
 import contextlib
-from datetime import datetime
 import io
 import json
 import re
 import shutil
 import threading
 import multiprocessing
+import sys
+from datetime import datetime
 from pathlib import Path
 
+import pydeck as pdk
 import geopandas as gpd
 import streamlit as st
 
 from main_get_elevation import generate_elevation_plot
 from pyproj import Transformer
 from shapely.geometry import Point
+from shapely.ops import transform
+
+try:
+    if sys.platform != "win32":
+        multiprocessing.set_start_method("fork", force=True)
+except RuntimeError:
+    pass
 
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
@@ -48,6 +57,15 @@ def epsg_to_wgs84(x: float, y: float, epsg: int) -> tuple[float, float]:
     transformer = Transformer.from_crs(epsg, 4326, always_xy=True)
     lon, lat = transformer.transform(x, y)
     return lat, lon
+
+
+def circle_polygon_wgs84(lon: float, lat: float, radius_m: float):
+    """Return a WGS84 polygon for a meter-based buffer around a point."""
+    pt = Point(lon, lat)
+    to_m = Transformer.from_crs(4326, 3857, always_xy=True).transform
+    to_deg = Transformer.from_crs(3857, 4326, always_xy=True).transform
+    buffered = transform(to_m, pt).buffer(radius_m)
+    return transform(to_deg, buffered)
 
 
 class LiveLogger(io.TextIOBase):
@@ -124,7 +142,8 @@ def run_elevation_worker(run_dir: Path, run_ts: str, config: dict, stop_event: t
     run_dir.parent.mkdir(exist_ok=True)
     run_dir.mkdir(exist_ok=True, parents=True)
     RUN_JOBS[run_ts] = {"stop": stop_event}
-    process = multiprocessing.Process(
+    ctx = multiprocessing.get_context("fork" if sys.platform != "win32" else "spawn")
+    process = ctx.Process(
         target=_run_process_job,
         args=(run_dir, run_ts, config),
         daemon=True,
@@ -155,6 +174,25 @@ def run_elevation_worker(run_dir: Path, run_ts: str, config: dict, stop_event: t
                 fh.write(f"Failed to finalize run folder: {exc}\n")
         except Exception:
             print(f"Failed to finalize run folder: {exc}")
+
+
+def start_run(config: dict) -> None:
+    """Start a run synchronously in the main thread to set state before render."""
+    run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    st.session_state["run_starting"] = True
+    st.session_state["run_ts_pending"] = run_ts
+    run_dir = Path("runs") / f"{run_ts}_IN_PROGRESS"
+    run_dir.parent.mkdir(exist_ok=True)
+    run_dir.mkdir(exist_ok=True, parents=True)
+    save_config(config)
+    stop_event = threading.Event()
+    RUN_JOBS[run_ts] = {"stop": stop_event}
+    thread = threading.Thread(
+        target=run_elevation_worker,
+        args=(run_dir, run_ts, config.copy(), stop_event),
+        daemon=True,
+    )
+    thread.start()
 
 
 @st.cache_resource(show_spinner=False)
@@ -209,10 +247,29 @@ st.set_page_config(page_title="Elevation Tool Settings", page_icon="⛰️", lay
 st.title("Elevation Tool Settings")
 #st.caption("Adjust parameters below; changes are written to config.json automatically.")
 
+if "run_starting" not in st.session_state:
+    st.session_state["run_starting"] = False
+if "run_ts_pending" not in st.session_state:
+    st.session_state["run_ts_pending"] = None
+
 current_config = load_config()
 runs_dir = Path("runs")
 in_progress_runs = sorted([p for p in runs_dir.glob("*_IN_PROGRESS") if p.is_dir()], reverse=True)
 current_run_dir = in_progress_runs[0] if in_progress_runs else None
+
+# Clear pending flag once the pending run has finished
+pending_ts = st.session_state.get("run_ts_pending")
+if pending_ts and not current_run_dir:
+    finished_match = (
+        runs_dir / f"{pending_ts}_DONE",
+        runs_dir / f"{pending_ts}_FAILED",
+        runs_dir / f"{pending_ts}_CANCELLED",
+    )
+    if any(p.exists() for p in finished_match):
+        st.session_state["run_starting"] = False
+        st.session_state["run_ts_pending"] = None
+
+hide_results = bool(current_run_dir) or st.session_state.get("run_starting", False)
 if current_run_dir:
     st.caption("Auto-refreshing while run is in progress.")
 
@@ -287,14 +344,12 @@ else:
     with col1:
         coord_x = st.number_input(
             choice_meta["labels"][0],
-            value=float(st.session_state[key_x]),
             format="%.3f",
             key=key_x,
         )
     with col2:
         coord_y = st.number_input(
             choice_meta["labels"][1],
-            value=float(st.session_state[key_y]),
             format="%.3f",
             key=key_y,
         )
@@ -332,32 +387,48 @@ valid_coords = latitude is not None and longitude is not None and is_in_switzerl
 if not valid_coords:
     st.error("Coordinates must be inside Switzerland.")
 
+if latitude is not None and longitude is not None and not hide_results:
+    st.subheader("Preview")
+    #st.caption("Quick look at the selected center and radius.")
+    # Preview map with center point and radius circle
+    circle_wgs84 = circle_polygon_wgs84(longitude, latitude, radius)
+    polygon_coords = [list(coord) for coord in circle_wgs84.exterior.coords]
+    view_state = pdk.ViewState(latitude=latitude, longitude=longitude, zoom=13)
+    layers = [
+        pdk.Layer(
+            "PolygonLayer",
+            data=[{"polygon": polygon_coords}],
+            get_polygon="polygon",
+            get_fill_color=[255, 140, 0, 60],
+            get_line_color=[255, 140, 0, 200],
+            line_width_min_pixels=2,
+        ),
+        pdk.Layer(
+            "ScatterplotLayer",
+            data=[{"lat": latitude, "lon": longitude}],
+            get_position="[lon, lat]",
+            get_fill_color=[0, 0, 0, 255],
+            get_radius=30,
+        ),
+    ]
+    st.pydeck_chart(
+        pdk.Deck(
+            map_style="https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
+            initial_view_state=view_state,
+            layers=layers,
+            tooltip={"text": "Center\nLat: {lat}\nLon: {lon}\nRadius: " + f"{radius:.0f} m"},
+        )
+    )
+    st.divider()
+
 if new_config != current_config and latitude is not None and longitude is not None:
     save_config(new_config)
     #st.info(f"Saved coordinates in WGS84: lat {latitude:.6f}, lon {longitude:.6f}")
 
-start_disabled = bool(current_run_dir)
-if st.button("Start elevation run", disabled=start_disabled):
-    if current_run_dir:
-        st.warning("A run is already in progress. Please wait for it to finish.")
-    elif not valid_coords:
-        st.error("Please enter coordinates in Switzerland before starting.")
-    else:
-        save_config(new_config)
-        run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_dir = Path("runs") / f"{run_ts}_IN_PROGRESS"
-        stop_event = threading.Event()
-        RUN_JOBS[run_ts] = {"stop": stop_event}
-        thread = threading.Thread(
-            target=run_elevation_worker,
-            args=(run_dir, run_ts, new_config.copy(), stop_event),
-            daemon=True,
-        )
-        thread.start()
-        import time
-        time.sleep(1.5)
-        st.rerun()
-        #st.success(f"Started elevation run {run_ts}. Logs will stream below; files in {run_dir}.")
+start_disabled = bool(current_run_dir) or not valid_coords
+if st.button("Start elevation run", disabled=start_disabled, on_click=start_run, args=(new_config.copy(),)):
+    # on_click handles starting; rerun will occur automatically
+    pass
 
 if current_run_dir:
     st.info(f"Run in progress: {current_run_dir.name}")
@@ -385,10 +456,14 @@ if current_run_dir:
             progress_val = extract_progress(raw_text)
         except Exception:
             live_logs = "(Could not read live log.)"
+    progress_slot = st.empty()
+    status_slot = st.empty()
     if progress_val < 0.001:
-        st.caption("Connecting to the Swiss GeoAdmin API...")
-    st.progress(progress_val, text=f"{progress_val*100:.1f}% complete")
-else:
+        status_slot.caption("Connecting to the Swiss GeoAdmin API...")
+    else:
+        status_slot.empty()
+    progress_slot.progress(progress_val, text=f"{progress_val*100:.1f}% complete")
+elif not hide_results:
     finished_runs = sorted(
         [p for p in runs_dir.glob("*_DONE") if p.is_dir()]
         + [p for p in runs_dir.glob("*_FAILED") if p.is_dir()]
@@ -397,6 +472,7 @@ else:
     )
     latest_finished = finished_runs[0] if finished_runs else None
     if latest_finished:
+        st.subheader("Last completed run")
         status = "succeeded" if latest_finished.name.endswith("_DONE") else "failed" if latest_finished.name.endswith("_FAILED") else "cancelled"
         summary_text = "completed" if status == "succeeded" else "failed" if status == "failed" else "cancelled"
         if status == "succeeded":
@@ -441,47 +517,48 @@ if current_run_dir:
     st.rerun()
 
 
-completed_runs = sorted(
-    [p for p in runs_dir.glob("*_DONE") if p.is_dir()]
-    + [p for p in runs_dir.glob("*_FAILED") if p.is_dir()]
-    + [p for p in runs_dir.glob("*_CANCELLED") if p.is_dir()],
-    reverse=True,
-)
+if not hide_results:
+    completed_runs = sorted(
+        [p for p in runs_dir.glob("*_DONE") if p.is_dir()]
+        + [p for p in runs_dir.glob("*_FAILED") if p.is_dir()]
+        + [p for p in runs_dir.glob("*_CANCELLED") if p.is_dir()],
+        reverse=True,
+    )
 
-if not completed_runs:
-    #st.info("No completed runs yet.")
-    pass
-else:
-    st.subheader("Completed runs")
-    options = ["No run selected"] + [p.name for p in completed_runs]
-    selected = st.selectbox("Select a run to view", options)
-    if selected != "No run selected":
-        selected_path = runs_dir / selected
-        stats_path = selected_path / "stats.json"
-        plot_path = selected_path / "plot.png"
-        zip_path = (
-            selected_path.with_suffix(selected_path.suffix + ".zip")
-            if selected_path.suffix
-            else Path(str(selected_path) + ".zip")
-        )
-
-        if stats_path.exists():
-            try:
-                stats_view = json.loads(stats_path.read_text())
-                st.write(stats_view)
-            except Exception:
-                st.warning("Could not read stats.json for this run.")
-
-        if plot_path.exists():
-            st.image(str(plot_path), caption="Elevation plot", use_container_width=True)
-        else:
-            st.info("No plot found for this run.")
-
-        if zip_path.exists():
-            st.download_button(
-                "Download run zip",
-                data=zip_path.read_bytes(),
-                file_name=zip_path.name,
+    if not completed_runs:
+        #st.info("No completed runs yet.")
+        pass
+    else:
+        st.subheader("Completed runs")
+        options = ["No run selected"] + [p.name for p in completed_runs]
+        selected = st.selectbox("Select a run to view", options)
+        if selected != "No run selected":
+            selected_path = runs_dir / selected
+            stats_path = selected_path / "stats.json"
+            plot_path = selected_path / "plot.png"
+            zip_path = (
+                selected_path.with_suffix(selected_path.suffix + ".zip")
+                if selected_path.suffix
+                else Path(str(selected_path) + ".zip")
             )
-        else:
-            st.info("Zip archive not found for this run.")
+
+            if stats_path.exists():
+                try:
+                    stats_view = json.loads(stats_path.read_text())
+                    st.write(stats_view)
+                except Exception:
+                    st.warning("Could not read stats.json for this run.")
+
+            if plot_path.exists():
+                st.image(str(plot_path), caption="Elevation plot", use_container_width=True)
+            else:
+                st.info("No plot found for this run.")
+
+            if zip_path.exists():
+                st.download_button(
+                    "Download run zip",
+                    data=zip_path.read_bytes(),
+                    file_name=zip_path.name,
+                )
+            else:
+                st.info("Zip archive not found for this run.")

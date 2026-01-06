@@ -1,0 +1,9 @@
+{
+    "center_point": [
+        47.37145730191041,
+        8.539358201393542
+    ],
+    "vehicle_weight": 15000.0,
+    "radius": 500.0,
+    "min_resolution": 5.0
+}

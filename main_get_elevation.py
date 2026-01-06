@@ -279,6 +279,16 @@ def generate_elevation_plot(config=None, stop_event=None):
                     source=ctx.providers.OpenStreetMap.Mapnik)
 
     street_width = config["radius"] / 15000
+    center_pt = center_m.iloc[0]
+    ax.plot(
+        center_pt.x,
+        center_pt.y,
+        marker="+",
+        markersize=14,
+        markeredgewidth=3,
+        color="black",
+        zorder=6,
+    )
 
     #Plot each profile as a colored line
     for p in profiles_to_plot:
