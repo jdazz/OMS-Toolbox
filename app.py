@@ -6,12 +6,14 @@ import shutil
 import threading
 import multiprocessing
 import sys
+from math import cos, radians
 from datetime import datetime
 from pathlib import Path
 
 import geopandas as gpd
 import folium
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 
 from main_get_elevation import generate_elevation_plot
@@ -432,7 +434,7 @@ if not valid_coords:
 
 if latitude is not None and longitude is not None and not hide_results:
     st.subheader("Preview")
-    st.caption("Click the map to set the center point; the app auto-picks a working basemap.")
+    st.caption("Click the map to set the center point.")
 
     # Provide multiple basemap sources with an automatic availability probe
     tile_candidates = [
@@ -459,6 +461,12 @@ if latitude is not None and longitude is not None and not hide_results:
     ]
 
     default_tile_id = pick_tile_layer(tile_candidates)
+    st.write(
+        {
+            "DEBUG_tile_default": default_tile_id,
+            "DEBUG_tile_candidates": [c["id"] for c in tile_candidates],
+        }
+    )
 
     fmap = folium.Map(location=[latitude, longitude], zoom_start=13, tiles=None)
     tile_layer_added = False
@@ -490,6 +498,7 @@ if latitude is not None and longitude is not None and not hide_results:
 
     if not tile_layer_added:
         st.warning("Could not load any basemap tiles. Check network access to tile providers.")
+    st.write({"DEBUG_tile_layer_added": tile_layer_added})
 
     folium.Circle(
         location=[latitude, longitude],
@@ -502,7 +511,36 @@ if latitude is not None and longitude is not None and not hide_results:
         location=[latitude, longitude],
         icon=folium.Icon(color="black", icon="plus"),
     ).add_to(fmap)
-    click_res = st_folium(fmap, height=420, width="100%", key="preview_map")
+    map_render_mode = None
+    try:
+        click_res = st_folium(fmap, height=420, width="100%", key="preview_map")
+        map_render_mode = "st_folium"
+        st.write({"DEBUG_click_res_keys": list(click_res.keys()) if click_res else None, "DEBUG_map_mode": map_render_mode})
+    except Exception as exc:
+        st.error(f"Preview map failed to render via st_folium: {exc}")
+        # Fallback: render the Folium HTML directly to avoid dynamic module imports
+        try:
+            components.html(fmap._repr_html_(), height=420, scrolling=False)
+            map_render_mode = "components.html"
+            st.write({"DEBUG_map_mode": map_render_mode})
+        except Exception as exc2:
+            st.error(f"Fallback map render failed: {exc2}")
+            # Fallback: simple OpenStreetMap embed iframe; no app JS required
+            try:
+                delta_lat = radius / 111_320  # rough meters per degree latitude
+                delta_lon = radius / (111_320 * max(cos(radians(latitude)), 0.1))
+                bbox = f"{longitude - delta_lon},{latitude - delta_lat},{longitude + delta_lon},{latitude + delta_lat}"
+                embed_url = (
+                    "https://www.openstreetmap.org/export/embed.html"
+                    f"?bbox={bbox}&layer=mapnik&marker={latitude},{longitude}"
+                )
+                components.iframe(embed_url, height=420)
+                map_render_mode = "osm_iframe"
+                st.info("Using fallback OpenStreetMap embed (no interactivity for clicks).")
+                st.write({"DEBUG_map_mode": map_render_mode, "DEBUG_embed_url": embed_url})
+            except Exception as exc3:
+                st.error(f"OpenStreetMap embed fallback failed: {exc3}")
+        click_res = None
     last_clicked = (click_res or {}).get("last_clicked")
     if last_clicked:
         new_lat = float(last_clicked["lat"])
