@@ -278,16 +278,22 @@ def generate_elevation_plot(config=None, stop_event=None):
     ctx.add_basemap(ax, crs=edges_3857.crs.to_string(),
                     source=ctx.providers.OpenStreetMap.Mapnik)
 
+    min_point_xy = None
+    if len(all_points_h) > 0:
+        min_idx = int(np.argmin(all_points_h))
+        min_point_xy = (all_points_x[min_idx], all_points_y[min_idx])
+
     street_width = config["radius"] / 15000
     center_pt = center_m.iloc[0]
     ax.plot(
         center_pt.x,
         center_pt.y,
         marker="+",
-        markersize=14,
-        markeredgewidth=3,
-        color="black",
-        zorder=6,
+        markersize=16,
+        markeredgewidth=3.5,
+        color="red",
+        zorder=7,
+        label="Center point",
     )
 
     #Plot each profile as a colored line
@@ -307,6 +313,18 @@ def generate_elevation_plot(config=None, stop_event=None):
             linewidths=5,
         )
         ax.add_collection(lc)
+
+    if min_point_xy is not None:
+        ax.scatter(
+            [min_point_xy[0]],
+            [min_point_xy[1]],
+            color="red",
+            s=50,
+            marker="v",
+            zorder=7,
+            label="Minimal elevation",
+        )
+        ax.legend(loc="lower left")
 
     # Plot circle boundary
     circle_3857 = gpd.GeoSeries([circle], crs="EPSG:4326").to_crs(3857)

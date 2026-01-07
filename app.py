@@ -9,14 +9,15 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import pydeck as pdk
 import geopandas as gpd
+import folium
 import streamlit as st
+from streamlit_folium import st_folium
 
 from main_get_elevation import generate_elevation_plot
 from pyproj import Transformer
 from shapely.geometry import Point
-from shapely.ops import transform
+import requests
 
 try:
     if sys.platform != "win32":
@@ -57,15 +58,6 @@ def epsg_to_wgs84(x: float, y: float, epsg: int) -> tuple[float, float]:
     transformer = Transformer.from_crs(epsg, 4326, always_xy=True)
     lon, lat = transformer.transform(x, y)
     return lat, lon
-
-
-def circle_polygon_wgs84(lon: float, lat: float, radius_m: float):
-    """Return a WGS84 polygon for a meter-based buffer around a point."""
-    pt = Point(lon, lat)
-    to_m = Transformer.from_crs(4326, 3857, always_xy=True).transform
-    to_deg = Transformer.from_crs(3857, 4326, always_xy=True).transform
-    buffered = transform(to_m, pt).buffer(radius_m)
-    return transform(to_deg, buffered)
 
 
 class LiveLogger(io.TextIOBase):
@@ -193,6 +185,7 @@ def start_run(config: dict) -> None:
         daemon=True,
     )
     thread.start()
+    st.rerun()
 
 
 @st.cache_resource(show_spinner=False)
@@ -243,8 +236,34 @@ def extract_progress(log_text: str) -> float:
     return 0.0
 
 
-st.set_page_config(page_title="Elevation Tool Settings", page_icon="⛰️", layout="centered")
-st.title("Elevation Tool Settings")
+def _probe_tile(url: str, timeout: float = 1.5) -> bool:
+    """Lightweight availability probe for a tile endpoint."""
+    try:
+        resp = requests.get(url, timeout=timeout, stream=True)
+        return resp.ok
+    except Exception:
+        return False
+
+
+def pick_tile_layer(candidates: list[dict]) -> str:
+    """
+    Try each tile provider until one responds; fallback to the first entry.
+    Keeps the choice in session_state to avoid repeated probes.
+    """
+    cached = st.session_state.get("active_tile_layer")
+    if cached:
+        return cached
+    for cand in candidates:
+        probe_url = cand.get("probe")
+        if probe_url and _probe_tile(probe_url):
+            st.session_state["active_tile_layer"] = cand["id"]
+            return cand["id"]
+    st.session_state["active_tile_layer"] = candidates[0]["id"]
+    return candidates[0]["id"]
+
+
+st.set_page_config(page_title="Downhill Energy Mapping Tool", page_icon="⛰️", layout="centered")
+st.title("Downhill Energy Mapping Tool")
 #st.caption("Adjust parameters below; changes are written to config.json automatically.")
 
 if "run_starting" not in st.session_state:
@@ -270,8 +289,7 @@ if pending_ts and not current_run_dir:
         st.session_state["run_ts_pending"] = None
 
 hide_results = bool(current_run_dir) or st.session_state.get("run_starting", False)
-if current_run_dir:
-    st.caption("Auto-refreshing while run is in progress.")
+st.subheader("Configurations")
 
 coord_systems = {
     "Latitude/Longitude (WGS84)": {"epsg": 4326, "labels": ("Latitude", "Longitude")},
@@ -291,6 +309,31 @@ coord_choice = st.selectbox(
 )
 choice_meta = coord_systems[coord_choice]
 current_lat, current_lon = current_config["center_point"]
+pending_click = st.session_state.pop("map_click_pending", None)
+if pending_click:
+    try:
+        new_lat = float(pending_click["lat"])
+        new_lon = float(pending_click["lon"])
+        current_lat, current_lon = new_lat, new_lon
+        st.session_state["lat_decimal"] = new_lat
+        st.session_state["lon_decimal"] = new_lon
+        if st.session_state.get("wgs84_input_mode") == "Degrees, minutes, seconds":
+            def set_dms(val: float, prefix: str) -> None:
+                deg = int(val)
+                rem = abs(val - deg) * 60
+                minutes = int(rem)
+                seconds = (rem - minutes) * 60
+                st.session_state[f"{prefix}_deg"] = deg
+                st.session_state[f"{prefix}_min"] = minutes
+                st.session_state[f"{prefix}_sec"] = seconds
+            set_dms(new_lat, "lat")
+            set_dms(new_lon, "lon")
+        if choice_meta["epsg"] != 4326:
+            cx, cy = wgs84_to_epsg(new_lat, new_lon, choice_meta["epsg"])
+            st.session_state[f"coord_x_{choice_meta['epsg']}"] = float(cx)
+            st.session_state[f"coord_y_{choice_meta['epsg']}"] = float(cy)
+    except Exception:
+        pass
 
 if choice_meta["epsg"] == 4326:
     lat_input_mode = st.radio(
@@ -389,36 +432,83 @@ if not valid_coords:
 
 if latitude is not None and longitude is not None and not hide_results:
     st.subheader("Preview")
-    #st.caption("Quick look at the selected center and radius.")
-    # Preview map with center point and radius circle
-    circle_wgs84 = circle_polygon_wgs84(longitude, latitude, radius)
-    polygon_coords = [list(coord) for coord in circle_wgs84.exterior.coords]
-    view_state = pdk.ViewState(latitude=latitude, longitude=longitude, zoom=13)
-    layers = [
-        pdk.Layer(
-            "PolygonLayer",
-            data=[{"polygon": polygon_coords}],
-            get_polygon="polygon",
-            get_fill_color=[255, 140, 0, 60],
-            get_line_color=[255, 140, 0, 200],
-            line_width_min_pixels=2,
-        ),
-        pdk.Layer(
-            "ScatterplotLayer",
-            data=[{"lat": latitude, "lon": longitude}],
-            get_position="[lon, lat]",
-            get_fill_color=[0, 0, 0, 255],
-            get_radius=30,
-        ),
+    st.caption("Click the map to set the center point; the app auto-picks a working basemap.")
+
+    # Provide multiple basemap sources with an automatic availability probe
+    tile_candidates = [
+        {
+            "label": "CartoDB Voyager",
+            "id": "CartoDB.Voyager",
+            "probe": "https://cartodb-basemaps-a.global.ssl.fastly.net/rastertiles/voyager/0/0/0.png",
+        },
+        {
+            "label": "OpenStreetMap",
+            "id": "OpenStreetMap",
+            "probe": "https://tile.openstreetmap.org/0/0/0.png",
+        },
+        {
+            "label": "CartoDB Positron",
+            "id": "CartoDB.Positron",
+            "probe": "https://cartodb-basemaps-a.global.ssl.fastly.net/light_all/0/0/0.png",
+        },
+        {
+            "label": "Stamen Toner",
+            "id": "Stamen Toner",
+            "probe": "https://stamen-tiles.a.ssl.fastly.net/toner/0/0/0.png",
+        },
     ]
-    st.pydeck_chart(
-        pdk.Deck(
-            map_style="https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
-            initial_view_state=view_state,
-            layers=layers,
-            tooltip={"text": "Center\nLat: {lat}\nLon: {lon}\nRadius: " + f"{radius:.0f} m"},
-        )
-    )
+
+    default_tile_id = pick_tile_layer(tile_candidates)
+
+    fmap = folium.Map(location=[latitude, longitude], zoom_start=13, tiles=None)
+    tile_layer_added = False
+    # Add tiles in order, showing the detected-available one by default; failures are skipped
+    for cand in tile_candidates:
+        try:
+            folium.TileLayer(
+                cand["id"],
+                name=cand["label"],
+                control=True,
+                show=(cand["id"] == default_tile_id),
+            ).add_to(fmap)
+            tile_layer_added = True
+        except Exception:
+            continue
+
+    # Final safety fallback to Folium's default OpenStreetMap tiles
+    if not tile_layer_added:
+        try:
+            folium.TileLayer(
+                "OpenStreetMap",
+                name="OpenStreetMap (fallback)",
+                control=True,
+                show=True,
+            ).add_to(fmap)
+            tile_layer_added = True
+        except Exception:
+            pass
+
+    if not tile_layer_added:
+        st.warning("Could not load any basemap tiles. Check network access to tile providers.")
+
+    folium.Circle(
+        location=[latitude, longitude],
+        radius=radius,
+        color="#FF8C00",
+        fill=True,
+        fill_opacity=0.25,
+    ).add_to(fmap)
+    folium.Marker(
+        location=[latitude, longitude],
+        icon=folium.Icon(color="black", icon="plus"),
+    ).add_to(fmap)
+    click_res = st_folium(fmap, height=420, width="100%", key="preview_map")
+    last_clicked = (click_res or {}).get("last_clicked")
+    if last_clicked:
+        new_lat = float(last_clicked["lat"])
+        new_lon = float(last_clicked["lng"])
+        st.session_state["map_click_pending"] = {"lat": new_lat, "lon": new_lon}
+        st.rerun()
     st.divider()
 
 if new_config != current_config and latitude is not None and longitude is not None:
@@ -463,52 +553,6 @@ if current_run_dir:
     else:
         status_slot.empty()
     progress_slot.progress(progress_val, text=f"{progress_val*100:.1f}% complete")
-elif not hide_results:
-    finished_runs = sorted(
-        [p for p in runs_dir.glob("*_DONE") if p.is_dir()]
-        + [p for p in runs_dir.glob("*_FAILED") if p.is_dir()]
-        + [p for p in runs_dir.glob("*_CANCELLED") if p.is_dir()],
-        reverse=True,
-    )
-    latest_finished = finished_runs[0] if finished_runs else None
-    if latest_finished:
-        st.subheader("Last completed run")
-        status = "succeeded" if latest_finished.name.endswith("_DONE") else "failed" if latest_finished.name.endswith("_FAILED") else "cancelled"
-        summary_text = "completed" if status == "succeeded" else "failed" if status == "failed" else "cancelled"
-        if status == "succeeded":
-            #st.success(f"Last run {latest_finished.name} {summary_text}. Results in {latest_finished}.")
-            pass
-        elif status == "failed":
-            st.error(f"Last run {latest_finished.name} {summary_text}. See {latest_finished}.")
-        else:
-            st.warning(f"Last run {latest_finished.name} was cancelled.")
-
-        stats_path = latest_finished / "stats.json"
-        plot_path = latest_finished / "plot.png"
-        log_path = latest_finished / "live.log"
-        zip_path = latest_finished.with_suffix(latest_finished.suffix + ".zip") if latest_finished.suffix else Path(str(latest_finished) + ".zip")
-
-        if stats_path.exists():
-            try:
-                stats_view = json.loads(stats_path.read_text())
-                st.write(
-                    {
-                        "profiles_found": stats_view.get("total_profiles_found"),
-                        "total_edges": stats_view.get("total_edges"),
-                        "max_drop_m": stats_view.get("dh_max"),
-                        "energy_buffer_kwh": stats_view.get("energy_buffer_kwh"),
-                    }
-                )
-            except Exception:
-                st.warning("Could not read stats.json for the last run.")
-        if plot_path.exists():
-            st.image(str(plot_path), caption="Elevation plot", use_container_width=True)
-        if zip_path.exists():
-            st.download_button(
-                "Download last run zip",
-                data=zip_path.read_bytes(),
-                file_name=zip_path.name,
-            )
 
 if current_run_dir:
     import time
@@ -518,47 +562,85 @@ if current_run_dir:
 
 
 if not hide_results:
-    completed_runs = sorted(
-        [p for p in runs_dir.glob("*_DONE") if p.is_dir()]
-        + [p for p in runs_dir.glob("*_FAILED") if p.is_dir()]
-        + [p for p in runs_dir.glob("*_CANCELLED") if p.is_dir()],
-        reverse=True,
-    )
+    results_placeholder = st.empty()
+    with results_placeholder.container():
+        finished_runs = sorted(
+            [p for p in runs_dir.glob("*_DONE") if p.is_dir()]
+            + [p for p in runs_dir.glob("*_FAILED") if p.is_dir()]
+            + [p for p in runs_dir.glob("*_CANCELLED") if p.is_dir()],
+            reverse=True,
+        )
+        latest_finished = finished_runs[0] if finished_runs else None
+        if latest_finished:
+            st.subheader("Last completed run")
+            status = "succeeded" if latest_finished.name.endswith("_DONE") else "failed" if latest_finished.name.endswith("_FAILED") else "cancelled"
+            summary_text = "completed" if status == "succeeded" else "failed" if status == "failed" else "cancelled"
+            if status == "succeeded":
+                pass
+            elif status == "failed":
+                st.error(f"Last run {latest_finished.name} {summary_text}. See {latest_finished}.")
+            else:
+                st.warning(f"Last run {latest_finished.name} was cancelled.")
 
-    if not completed_runs:
-        #st.info("No completed runs yet.")
-        pass
-    else:
-        st.subheader("Completed runs")
-        options = ["No run selected"] + [p.name for p in completed_runs]
-        selected = st.selectbox("Select a run to view", options)
-        if selected != "No run selected":
-            selected_path = runs_dir / selected
-            stats_path = selected_path / "stats.json"
-            plot_path = selected_path / "plot.png"
-            zip_path = (
-                selected_path.with_suffix(selected_path.suffix + ".zip")
-                if selected_path.suffix
-                else Path(str(selected_path) + ".zip")
-            )
+            stats_path = latest_finished / "stats.json"
+            plot_path = latest_finished / "plot.png"
+            log_path = latest_finished / "live.log"
+            zip_path = latest_finished.with_suffix(latest_finished.suffix + ".zip") if latest_finished.suffix else Path(str(latest_finished) + ".zip")
 
             if stats_path.exists():
                 try:
                     stats_view = json.loads(stats_path.read_text())
-                    st.write(stats_view)
+                    st.write(
+                        {
+                            "profiles_found": stats_view.get("total_profiles_found"),
+                            "total_edges": stats_view.get("total_edges"),
+                            "max_drop_m": stats_view.get("dh_max"),
+                            "energy_buffer_kwh": stats_view.get("energy_buffer_kwh"),
+                        }
+                    )
                 except Exception:
-                    st.warning("Could not read stats.json for this run.")
-
+                    st.warning("Could not read stats.json for the last run.")
             if plot_path.exists():
                 st.image(str(plot_path), caption="Elevation plot", use_container_width=True)
-            else:
-                st.info("No plot found for this run.")
-
             if zip_path.exists():
                 st.download_button(
-                    "Download run zip",
+                    "Download last run zip",
                     data=zip_path.read_bytes(),
                     file_name=zip_path.name,
                 )
-            else:
-                st.info("Zip archive not found for this run.")
+
+        completed_runs = finished_runs
+        if completed_runs:
+            st.subheader("Completed runs")
+            options = ["No run selected"] + [p.name for p in completed_runs]
+            selected = st.selectbox("Select a run to view", options, key="completed_run_select")
+            if selected != "No run selected":
+                selected_path = runs_dir / selected
+                stats_path = selected_path / "stats.json"
+                plot_path = selected_path / "plot.png"
+                zip_path = (
+                    selected_path.with_suffix(selected_path.suffix + ".zip")
+                    if selected_path.suffix
+                    else Path(str(selected_path) + ".zip")
+                )
+
+                if stats_path.exists():
+                    try:
+                        stats_view = json.loads(stats_path.read_text())
+                        st.write(stats_view)
+                    except Exception:
+                        st.warning("Could not read stats.json for this run.")
+
+                if plot_path.exists():
+                    st.image(str(plot_path), caption="Elevation plot", use_container_width=True)
+                else:
+                    st.info("No plot found for this run.")
+
+                if zip_path.exists():
+                    st.download_button(
+                        "Download run zip",
+                        data=zip_path.read_bytes(),
+                        file_name=zip_path.name,
+                    )
+                else:
+                    st.info("Zip archive not found for this run.")
