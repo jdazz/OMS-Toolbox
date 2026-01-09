@@ -20,6 +20,7 @@ from main_get_elevation import generate_elevation_plot
 from pyproj import Transformer
 from shapely.geometry import Point
 import requests
+from pathlib import Path
 
 try:
     if sys.platform != "win32":
@@ -88,6 +89,25 @@ def _run_job_registry() -> dict[str, dict]:
 
 
 RUN_JOBS: dict[str, dict] = _run_job_registry()
+
+
+@st.cache_resource(show_spinner=False)
+def load_leaflet_assets() -> tuple[str, str]:
+    """
+    Load vendored Leaflet assets for offline embedding.
+    Falls back to empty strings if files are missing.
+    """
+    css = ""
+    js = ""
+    try:
+        css = Path("assets/leaflet/leaflet.css").read_text()
+    except Exception:
+        pass
+    try:
+        js = Path("assets/leaflet/leaflet.js").read_text()
+    except Exception:
+        pass
+    return css, js
 
 
 def _run_process_job(run_dir: Path, run_ts: str, config: dict) -> None:
@@ -434,41 +454,107 @@ if not valid_coords:
 
 if latitude is not None and longitude is not None and not hide_results:
     st.subheader("Preview")
-    # Lightweight Leaflet embed with radius overlay; falls back to static OSM iframe if needed
+
+    leaflet_css, leaflet_js = load_leaflet_assets()
     leaflet_html = f"""
     <div id="map" style="width: 100%; height: 420px;"></div>
-    <link
-      rel="stylesheet"
-      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
-      crossorigin=""
-    />
-    <script
-      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-      crossorigin=""
-    ></script>
+    <style>
+      {leaflet_css}
+      #map, #map * {{ cursor: crosshair !important; }}
+      .cross-icon {{
+        position: relative;
+        width: 18px;
+        height: 18px;
+      }}
+      .cross-icon::before,
+      .cross-icon::after {{
+        content: "";
+        position: absolute;
+        background: #000;
+      }}
+      .cross-icon::before {{
+        left: 50%;
+        top: 0;
+        width: 2px;
+        height: 100%;
+        transform: translateX(-50%);
+      }}
+      .cross-icon::after {{
+        top: 50%;
+        left: 0;
+        width: 100%;
+        height: 2px;
+        transform: translateY(-50%);
+      }}
+    </style>
+    <script>{leaflet_js}</script>
     <script>
       const lat = {latitude};
       const lon = {longitude};
       const radiusMeters = {radius};
-      const map = L.map('map').setView([lat, lon], 13);
-      L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-        maxZoom: 19,
-        attribution: '&copy; OpenStreetMap contributors'
-      }}).addTo(map);
-      L.marker([lat, lon]).addTo(map);
-      L.circle([lat, lon], {{
-        radius: radiusMeters,
-        color: '#FF8C00',
-        fillColor: '#FF8C00',
-        fillOpacity: 0.25
-      }}).addTo(map);
+
+      (function render() {{
+        const container = document.getElementById('map');
+        if (!container) {{
+          return;
+        }}
+
+        const renderFallback = (reason) => {{
+          const deltaLat = radiusMeters / 111320;
+          const deltaLon = radiusMeters / (111320 * Math.max(Math.cos(lat * Math.PI / 180), 0.1));
+          const bbox = `${{lon - deltaLon}},${{lat - deltaLat}},${{lon + deltaLon}},${{lat + deltaLat}}`;
+          const iframe = document.createElement('iframe');
+          iframe.src = `https://www.openstreetmap.org/export/embed.html?bbox=${{bbox}}&layer=mapnik&marker=${{lat}},${{lon}}`;
+          iframe.width = '100%';
+          iframe.height = '420';
+          iframe.style.border = '0';
+          container.replaceChildren(iframe);
+          const note = document.createElement('div');
+          note.textContent = reason || 'Using static OpenStreetMap preview (no circle overlay).';
+          note.style.font = '12px sans-serif';
+          note.style.color = '#666';
+          note.style.paddingTop = '6px';
+          container.appendChild(note);
+          container.dataset.rendered = 'fallback';
+        }};
+
+        const renderLeaflet = () => {{
+          if (typeof L === 'undefined') {{
+            renderFallback('Using static OpenStreetMap preview (Leaflet assets not available).');
+            return;
+          }}
+          const map = L.map('map').setView([lat, lon], 13);
+          L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+            maxZoom: 19,
+            attribution: '&copy; OpenStreetMap contributors'
+          }}).addTo(map);
+          const crossIcon = L.divIcon({{
+            className: 'cross-icon',
+            iconSize: [18, 18],
+            iconAnchor: [9, 9],
+          }});
+          L.marker([lat, lon], {{ icon: crossIcon, keyboard: false, title: 'Center point' }}).addTo(map);
+          L.circle([lat, lon], {{
+            radius: radiusMeters,
+            color: '#FF8C00',
+            fillColor: '#FF8C00',
+            fillOpacity: 0.25
+          }}).addTo(map);
+          container.dataset.rendered = 'leaflet';
+        }};
+
+        // Try Leaflet first; if scripts are blocked, fall back after a short delay
+        setTimeout(renderLeaflet, 50);
+        setTimeout(() => {{
+          if (!container.dataset.rendered) {{
+            renderFallback('Using static OpenStreetMap preview (Leaflet assets not available).');
+          }}
+        }}, 400);
+      }})();
     </script>
     """
     try:
         components.html(leaflet_html, height=440)
-        #st.write({"DEBUG_map_mode": "leaflet_embed"})
     except Exception as exc:
         st.error(f"Leaflet embed failed: {exc}")
         # Fallback static OSM iframe (no circle)
@@ -481,7 +567,7 @@ if latitude is not None and longitude is not None and not hide_results:
         )
         components.iframe(embed_url, height=420)
         st.info("Fallback to static OpenStreetMap embed; radius overlay not available in this mode.")
-        #st.write({"DEBUG_map_mode": "osm_iframe", "DEBUG_embed_url": embed_url})
+
     st.divider()
 
 if new_config != current_config and latitude is not None and longitude is not None:
