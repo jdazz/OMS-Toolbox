@@ -1,0 +1,25 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# OS / editor cruft
+.DS_Store
+.vscode/
+.idea/
+
+# Streamlit / app artifacts
+cache/
+runs/*_IN_PROGRESS/
+
+# Logs / temporary files
+*.log
+*.tmp
+
+# Zip outputs
+*.zip
