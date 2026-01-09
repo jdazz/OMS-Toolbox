@@ -175,35 +175,30 @@ def generate_elevation_plot(config=None, stop_event=None):
     center_gdf = gpd.GeoSeries([Point(center_point[1], center_point[0])],  # lon, lat!
                                crs="EPSG:4326")
 
-    #Transform to 3857 for distance calculations
-    center_m = center_gdf.to_crs(3857)
-
-    #Transform to Swiss coordinate system for API call
+    #Transform to Swiss coordinate system for API call and distance-accurate buffering
     center_ch = center_gdf.to_crs(2056)
     center_for_api = (center_ch.iloc[0].x, center_ch.iloc[0].y)
     #Get elevation of center point
     elevation_center = api_call_point(center_for_api)
 
+    # Define circle in meters using true metric CRS (LV95)
+    circle_ch = center_ch.buffer(radius)
+    center_3857 = center_ch.to_crs(3857)
 
-    # Define cricle in Meter
-    circle_m = center_m.buffer(radius)
-
-    # Transform circle back to WGS84
-    circle = circle_m.to_crs(4326).iloc[0]
-
-    #Get all edges which lie within the circle (also partly)
-    edges_circle = edges[edges.intersects(circle)]
-    nodes_circle = nodes[nodes.intersects(circle)]
+    #Work in LV95 for spatial filtering to avoid Web Mercator distortions
+    edges_lv95 = edges.to_crs(2056)
+    nodes_lv95 = nodes.to_crs(2056)
 
     #Get all edges which intersect with the circle
-    edges_intersecting = edges[edges.intersects(circle)]
+    edges_intersecting = edges_lv95[edges_lv95.intersects(circle_ch.iloc[0])]
 
     #Clip the intersecting edges to the circle
     edges_clipped = edges_intersecting.copy()
-    edges_clipped["geometry"] = edges_clipped.geometry.intersection(circle)
+    edges_clipped["geometry"] = edges_clipped.geometry.intersection(circle_ch.iloc[0])
     edges_clipped = edges_clipped[~edges_clipped.geometry.is_empty]
 
-
+    #Filter nodes to the circle
+    nodes_circle = nodes_lv95[nodes_lv95.intersects(circle_ch.iloc[0])]
 
     #Transform back to 3857 for plotting
     edges_3857 = edges_clipped.to_crs(3857)
@@ -217,7 +212,6 @@ def generate_elevation_plot(config=None, stop_event=None):
     all_points_x = np.array([])
     all_points_y = np.array([])
     all_points_h = np.array([])
-    transformer = Transformer.from_crs(2056, 3857, always_xy=True)
 
 
     profiles_to_plot = []
@@ -284,7 +278,8 @@ def generate_elevation_plot(config=None, stop_event=None):
         min_point_xy = (all_points_x[min_idx], all_points_y[min_idx])
 
     street_width = config["radius"] / 15000
-    center_pt = center_m.iloc[0]
+    
+    center_pt = center_3857.iloc[0]
     ax.plot(
         center_pt.x,
         center_pt.y,
@@ -327,7 +322,7 @@ def generate_elevation_plot(config=None, stop_event=None):
         ax.legend(loc="lower left")
 
     # Plot circle boundary
-    circle_3857 = gpd.GeoSeries([circle], crs="EPSG:4326").to_crs(3857)
+    circle_3857 = circle_ch.to_crs(3857)
     circle_3857.plot(ax=ax, facecolor="none", edgecolor="green", linewidth=2)
 
     ax.set_title("Elevation Profiles of Streets")

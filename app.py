@@ -434,119 +434,54 @@ if not valid_coords:
 
 if latitude is not None and longitude is not None and not hide_results:
     st.subheader("Preview")
-    st.caption("Click the map to set the center point.")
-
-    # Provide multiple basemap sources with an automatic availability probe
-    tile_candidates = [
-        {
-            "label": "CartoDB Voyager",
-            "id": "CartoDB.Voyager",
-            "probe": "https://cartodb-basemaps-a.global.ssl.fastly.net/rastertiles/voyager/0/0/0.png",
-        },
-        {
-            "label": "OpenStreetMap",
-            "id": "OpenStreetMap",
-            "probe": "https://tile.openstreetmap.org/0/0/0.png",
-        },
-        {
-            "label": "CartoDB Positron",
-            "id": "CartoDB.Positron",
-            "probe": "https://cartodb-basemaps-a.global.ssl.fastly.net/light_all/0/0/0.png",
-        },
-        {
-            "label": "Stamen Toner",
-            "id": "Stamen Toner",
-            "probe": "https://stamen-tiles.a.ssl.fastly.net/toner/0/0/0.png",
-        },
-    ]
-
-    default_tile_id = pick_tile_layer(tile_candidates)
-    st.write(
-        {
-            "DEBUG_tile_default": default_tile_id,
-            "DEBUG_tile_candidates": [c["id"] for c in tile_candidates],
-        }
-    )
-
-    fmap = folium.Map(location=[latitude, longitude], zoom_start=13, tiles=None)
-    tile_layer_added = False
-    # Add tiles in order, showing the detected-available one by default; failures are skipped
-    for cand in tile_candidates:
-        try:
-            folium.TileLayer(
-                cand["id"],
-                name=cand["label"],
-                control=True,
-                show=(cand["id"] == default_tile_id),
-            ).add_to(fmap)
-            tile_layer_added = True
-        except Exception:
-            continue
-
-    # Final safety fallback to Folium's default OpenStreetMap tiles
-    if not tile_layer_added:
-        try:
-            folium.TileLayer(
-                "OpenStreetMap",
-                name="OpenStreetMap (fallback)",
-                control=True,
-                show=True,
-            ).add_to(fmap)
-            tile_layer_added = True
-        except Exception:
-            pass
-
-    if not tile_layer_added:
-        st.warning("Could not load any basemap tiles. Check network access to tile providers.")
-    st.write({"DEBUG_tile_layer_added": tile_layer_added})
-
-    folium.Circle(
-        location=[latitude, longitude],
-        radius=radius,
-        color="#FF8C00",
-        fill=True,
-        fill_opacity=0.25,
-    ).add_to(fmap)
-    folium.Marker(
-        location=[latitude, longitude],
-        icon=folium.Icon(color="black", icon="plus"),
-    ).add_to(fmap)
-    map_render_mode = None
+    # Lightweight Leaflet embed with radius overlay; falls back to static OSM iframe if needed
+    leaflet_html = f"""
+    <div id="map" style="width: 100%; height: 420px;"></div>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script>
+      const lat = {latitude};
+      const lon = {longitude};
+      const radiusMeters = {radius};
+      const map = L.map('map').setView([lat, lon], 13);
+      L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
+      }}).addTo(map);
+      L.marker([lat, lon]).addTo(map);
+      L.circle([lat, lon], {{
+        radius: radiusMeters,
+        color: '#FF8C00',
+        fillColor: '#FF8C00',
+        fillOpacity: 0.25
+      }}).addTo(map);
+    </script>
+    """
     try:
-        click_res = st_folium(fmap, height=420, width="100%", key="preview_map")
-        map_render_mode = "st_folium"
-        st.write({"DEBUG_click_res_keys": list(click_res.keys()) if click_res else None, "DEBUG_map_mode": map_render_mode})
+        components.html(leaflet_html, height=440)
+        #st.write({"DEBUG_map_mode": "leaflet_embed"})
     except Exception as exc:
-        st.error(f"Preview map failed to render via st_folium: {exc}")
-        # Fallback: render the Folium HTML directly to avoid dynamic module imports
-        try:
-            components.html(fmap._repr_html_(), height=420, scrolling=False)
-            map_render_mode = "components.html"
-            st.write({"DEBUG_map_mode": map_render_mode})
-        except Exception as exc2:
-            st.error(f"Fallback map render failed: {exc2}")
-            # Fallback: simple OpenStreetMap embed iframe; no app JS required
-            try:
-                delta_lat = radius / 111_320  # rough meters per degree latitude
-                delta_lon = radius / (111_320 * max(cos(radians(latitude)), 0.1))
-                bbox = f"{longitude - delta_lon},{latitude - delta_lat},{longitude + delta_lon},{latitude + delta_lat}"
-                embed_url = (
-                    "https://www.openstreetmap.org/export/embed.html"
-                    f"?bbox={bbox}&layer=mapnik&marker={latitude},{longitude}"
-                )
-                components.iframe(embed_url, height=420)
-                map_render_mode = "osm_iframe"
-                st.info("Using fallback OpenStreetMap embed (no interactivity for clicks).")
-                st.write({"DEBUG_map_mode": map_render_mode, "DEBUG_embed_url": embed_url})
-            except Exception as exc3:
-                st.error(f"OpenStreetMap embed fallback failed: {exc3}")
-        click_res = None
-    last_clicked = (click_res or {}).get("last_clicked")
-    if last_clicked:
-        new_lat = float(last_clicked["lat"])
-        new_lon = float(last_clicked["lng"])
-        st.session_state["map_click_pending"] = {"lat": new_lat, "lon": new_lon}
-        st.rerun()
+        st.error(f"Leaflet embed failed: {exc}")
+        # Fallback static OSM iframe (no circle)
+        delta_lat = radius / 111_320  # rough meters per degree latitude
+        delta_lon = radius / (111_320 * max(cos(radians(latitude)), 0.1))
+        bbox = f"{longitude - delta_lon},{latitude - delta_lat},{longitude + delta_lon},{latitude + delta_lat}"
+        embed_url = (
+            "https://www.openstreetmap.org/export/embed.html"
+            f"?bbox={bbox}&layer=mapnik&marker={latitude},{longitude}"
+        )
+        components.iframe(embed_url, height=420)
+        st.info("Fallback to static OpenStreetMap embed; radius overlay not available in this mode.")
+        #st.write({"DEBUG_map_mode": "osm_iframe", "DEBUG_embed_url": embed_url})
     st.divider()
 
 if new_config != current_config and latitude is not None and longitude is not None:
@@ -587,10 +522,13 @@ if current_run_dir:
     progress_slot = st.empty()
     status_slot = st.empty()
     if progress_val < 0.001:
-        status_slot.caption("Connecting to the Swiss GeoAdmin API...")
+        #status_slot.caption("Connecting to the Swiss GeoAdmin API...")
+        progress_text = "Connecting to the Swiss GeoAdmin API..."
     else:
+        # Clear any lingering "connecting" status once progress starts
         status_slot.empty()
-    progress_slot.progress(progress_val, text=f"{progress_val*100:.1f}% complete")
+        progress_text = f"{progress_val*100:.1f}% complete"
+    progress_slot.progress(progress_val, text=progress_text)
 
 if current_run_dir:
     import time

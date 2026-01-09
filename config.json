@@ -3,7 +3,7 @@
         47.376979126256714,
         8.548457622528078
     ],
-    "vehicle_weight": 15000.0,
-    "radius": 700.0,
+    "vehicle_weight": 500.0,
+    "radius": 500.0,
     "min_resolution": 5.0
 }
